@@ -24,9 +24,12 @@ import {
   Folder,
   Send,
   Award,
-  Ban
+  Ban,
+  RotateCcw
 } from 'lucide-react';
 import CancelRequestCard, { type CancelRequestItem } from './CancelRequestCard';
+import CorrectionCard from './CorrectionCard';
+import type { WaitingCorrection } from '@/lib/corrections';
 import { canReviewAssignment, canonicalRole } from '@/lib/workflowAuthorization';
 
 // ── Types ─────────────────────────────────────────────────────────────────────
@@ -121,7 +124,8 @@ const PENDING_STAGE_CONFIG: Record<string, { label: string; icon: React.ReactNod
   DOC_VERIFICATION:   { label: 'Folder Document Audit',    icon: <FileText size={14} /> },      // Step 5 Track B
   SUBMISSION_PENDING: { label: 'Portal Filing Audit',      icon: <Send size={14} /> },          // Step 6
   WIN_LOSS_PENDING:   { label: 'Outcome Evaluation',       icon: <Award size={14} /> },         // Step 7
-  CANCELLATION:       { label: 'Cancellation Requests',    icon: <Ban size={14} /> },           // Any step
+  CANCELLATION:       { label: 'Skip Requests',    icon: <Ban size={14} /> },           // Any step
+  CORRECTION:         { label: 'Corrections',              icon: <RotateCcw size={14} /> },     // Reopened steps
 };
 
 const HISTORY_STAGE_CONFIG: Record<string, { label: string; icon: React.ReactNode }> = {
@@ -133,7 +137,7 @@ const HISTORY_STAGE_CONFIG: Record<string, { label: string; icon: React.ReactNod
   DOC_VERIFICATION:   { label: 'Folder Document Audit',    icon: <FileText size={14} /> },
   SUBMISSION_PENDING: { label: 'Portal Filing Audit',      icon: <Send size={14} /> },
   WIN_LOSS_PENDING:   { label: 'Outcome Evaluation',       icon: <Award size={14} /> },
-  CANCELLATION:       { label: 'Cancellation Requests',    icon: <Ban size={14} /> },
+  CANCELLATION:       { label: 'Skip Requests',    icon: <Ban size={14} /> },
 };
 
 const STAGE_CONFIG = PENDING_STAGE_CONFIG;
@@ -176,7 +180,8 @@ function getRoleStageCards(role: string): { key: string; label: string }[] {
       { key: 'DOC_VERIFICATION', label: 'Folder Document Audit' },
       { key: 'SUBMISSION_PENDING', label: 'Portal Filing Audit' },
       { key: 'WIN_LOSS_PENDING', label: 'Outcome Evaluation' },
-      { key: 'CANCELLATION', label: 'Cancellation Requests' },
+      { key: 'CANCELLATION', label: 'Skip Requests' },
+      { key: 'CORRECTION', label: 'Corrections' },
     ];
   }
   // Admin & fallback: full chronological pipeline
@@ -189,22 +194,25 @@ function getRoleStageCards(role: string): { key: string; label: string }[] {
     { key: 'DOC_VERIFICATION', label: 'Folder Document Audit' },
     { key: 'SUBMISSION_PENDING', label: 'Portal Filing Audit' },
     { key: 'WIN_LOSS_PENDING', label: 'Outcome Evaluation' },
-    { key: 'CANCELLATION', label: 'Cancellation Requests' },
+    { key: 'CANCELLATION', label: 'Skip Requests' },
+    { key: 'CORRECTION', label: 'Corrections' },
   ];
 }
 
 function getRolePillKeys(role: string, isHistory: boolean): string[] {
   const canonical = canonicalRole(role);
   if (canonical === 'Clearance Team') {
-    return ['ALL', 'SPEC_CLEARANCE'];
+    return isHistory ? ['ALL', 'SPEC_CLEARANCE'] : ['ALL', 'SPEC_CLEARANCE', 'CORRECTION'];
   }
   if (canonical === 'TPC Pricing Team') {
     return ['ALL', 'TPC_PRICING'];
   }
   if (canonical === 'MIS Team') {
-    return ['ALL', 'PAYMENT_APPROVAL', 'MIS_PRICING', 'DOC_VERIFICATION', 'SUBMISSION_PENDING', 'WIN_LOSS_PENDING', 'CANCELLATION'];
+    return ['ALL', 'PAYMENT_APPROVAL', 'MIS_PRICING', 'DOC_VERIFICATION', 'SUBMISSION_PENDING', 'WIN_LOSS_PENDING', 'CANCELLATION', 'CORRECTION'];
   }
-  return ['ALL', 'SPEC_CLEARANCE', 'PAYMENT_APPROVAL', 'TPC_PRICING', 'MIS_PRICING', 'DOC_VERIFICATION', 'SUBMISSION_PENDING', 'WIN_LOSS_PENDING', 'CANCELLATION'];
+  const keys = ['ALL', 'SPEC_CLEARANCE', 'PAYMENT_APPROVAL', 'TPC_PRICING', 'MIS_PRICING', 'DOC_VERIFICATION', 'SUBMISSION_PENDING', 'WIN_LOSS_PENDING', 'CANCELLATION'];
+  // Finished corrections are shown on their tender, not in the approvals history.
+  return isHistory ? keys : [...keys, 'CORRECTION'];
 }
 
 // ── Helpers ───────────────────────────────────────────────────────────────────
@@ -294,8 +302,10 @@ function normalizeApproval(a: any): ApprovalSummary {
 
 export default function ApprovalsCenter({ currentUser, fetchWithAuth, onCountsChange, showToast }: Props) {
   const [approvals, setApprovals] = useState<ApprovalSummary[]>([]);
-  // Requests to cancel a tender (queue CANCELLATION): shown first, above the approval requests.
+  // Requests to skip a tender (queue CANCELLATION): shown first, above the approval requests.
   const [cancelItems, setCancelItems] = useState<CancelRequestItem[]>([]);
+  // Corrected steps waiting for this user's check (queue CORRECTION); they are checked on the tender page.
+  const [correctionItems, setCorrectionItems] = useState<WaitingCorrection[]>([]);
   const [counts, setCounts] = useState<ApprovalCounts>({});
   const [pendingStageCounts, setPendingStageCounts] = useState<ApprovalCounts>({});
   const [historyStageCounts, setHistoryStageCounts] = useState<ApprovalCounts>({});
@@ -405,12 +415,12 @@ export default function ApprovalsCenter({ currentUser, fetchWithAuth, onCountsCh
     }
   }, [adminTab, isAdmin, search, selectedTeam, selectedRole]);
 
-  // Cancel requests for the list: in "All" and in their own queue, only for MIS Team and Admin.
+  // Skip requests for the list: in "All" and in their own queue, only for MIS Team and Admin.
   const loadCancellations = useCallback(async (
     stage: string, searchTerm: string, tab: 'PENDING' | 'HISTORY', histFilter: string, team: string, requester: string
   ): Promise<CancelRequestItem[]> => {
     if (!seesCancellations || (stage !== 'ALL' && stage !== 'CANCELLATION')) return [];
-    // Cancel requests go to MIS Team / Admin, and have no "changes requested" outcome.
+    // Skip requests go to MIS Team / Admin, and have no "changes requested" outcome.
     if (team !== 'ALL' && team !== 'misteam') return [];
     let status = 'PENDING';
     if (isAdmin && tab === 'HISTORY') {
@@ -427,6 +437,24 @@ export default function ApprovalsCenter({ currentUser, fetchWithAuth, onCountsCh
       return [];
     }
   }, [seesCancellations, isAdmin, getJsonShared]);
+
+  const loadCorrections = useCallback(async (
+    stage: string, searchTerm: string, tab: 'PENDING' | 'HISTORY', team: string, sender: string
+  ): Promise<WaitingCorrection[]> => {
+    if (!(isAdmin || isMis || isClearance) || (stage !== 'ALL' && stage !== 'CORRECTION')) return [];
+    if (tab === 'HISTORY') return [];
+    try {
+      const data = await getJsonShared('/api/tenders/corrections');
+      const list: WaitingCorrection[] = data?.success && Array.isArray(data.corrections) ? data.corrections : [];
+      const words = searchTerm.trim().toLowerCase();
+      return list.filter(c =>
+        (team === 'ALL' || team === (c.step === 'TECH_SPEC' ? 'clearance' : 'misteam'))
+        && (sender === 'ALL' || (c.submittedBy || '').toLowerCase() === sender.toLowerCase())
+        && (!words || [c.tenderId, c.tenderTitle, c.tenderRefNo, c.tenderAuthority].some(v => (v || '').toLowerCase().includes(words))));
+    } catch {
+      return [];
+    }
+  }, [isAdmin, isMis, isClearance, getJsonShared]);
 
   const fetchApprovals = useCallback(async (
     stageToFetch?: string,
@@ -469,15 +497,17 @@ export default function ApprovalsCenter({ currentUser, fetchWithAuth, onCountsCh
       params.set('limit', String(limit));
       params.set('page', '0');
       const seq = ++listSeqRef.current;
-      const onlyCancellations = currentStage === 'CANCELLATION';
-      const [data, cancellations] = await Promise.all([
-        onlyCancellations
+      const onlyOwnQueue = currentStage === 'CANCELLATION' || currentStage === 'CORRECTION';
+      const [data, cancellations, corrections] = await Promise.all([
+        onlyOwnQueue
           ? Promise.resolve({ success: true, approvals: [], hasMore: false, total: 0 })
           : getJsonShared(`/api/approvals/pending?${params.toString()}`),
-        loadCancellations(currentStage, currentSearch, tab, histFilter, currentTeam, currentRole)
+        loadCancellations(currentStage, currentSearch, tab, histFilter, currentTeam, currentRole),
+        loadCorrections(currentStage, currentSearch, tab, currentTeam, currentRole)
       ]);
       if (seq !== listSeqRef.current) return; // a newer list request was sent meanwhile
       setCancelItems(cancellations);
+      setCorrectionItems(corrections);
       if (data.success) {
         const rawList = Array.isArray(data.approvals) ? data.approvals : [];
         setApprovals(rawList.map(normalizeApproval));
@@ -494,7 +524,7 @@ export default function ApprovalsCenter({ currentUser, fetchWithAuth, onCountsCh
       setLoading(false);
       setRefreshing(false);
     }
-  }, [activeStage, search, adminTab, historyStatusFilter, selectedTeam, selectedRole, isAdmin, loadCancellations]);
+  }, [activeStage, search, adminTab, historyStatusFilter, selectedTeam, selectedRole, isAdmin, loadCancellations, loadCorrections]);
 
   useEffect(() => {
     fetchCounts();
@@ -1463,7 +1493,7 @@ export default function ApprovalsCenter({ currentUser, fetchWithAuth, onCountsCh
           <Loader2 size={32} className="spin" style={{ marginBottom: '12px' }} />
           <div>Loading approval requests...</div>
         </div>
-      ) : approvals.length === 0 && cancelItems.length === 0 ? (
+      ) : approvals.length === 0 && cancelItems.length === 0 && correctionItems.length === 0 ? (
         <div style={{
           textAlign: 'center', padding: '60px', color: 'var(--text-muted)',
           background: 'var(--bg-card, rgba(15, 23, 42, 0.45))', borderRadius: '12px', border: '1px solid var(--border-color)'
@@ -1514,6 +1544,7 @@ export default function ApprovalsCenter({ currentUser, fetchWithAuth, onCountsCh
         </div>
       ) : (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '12px' }}>
+          {correctionItems.map(item => <CorrectionCard key={`correction-${item.id}`} item={item} />)}
           {cancelItems.map(item => (
             <CancelRequestCard
               key={`cancel-${item.id}`}
